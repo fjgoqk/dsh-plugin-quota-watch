@@ -12,6 +12,10 @@ import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import os from 'node:os'
 import path from 'node:path'
+import { readCodebuddyUsage } from './lib/codebuddy.js'
+import { readAntigravityUsage } from './lib/antigravity.js'
+import { readUsageDays } from './lib/usage.js'
+import { DEFAULT_STORE_PATH, createUsageRecorder, readSelfUsage } from './lib/self-usage.js'
 
 export const name = 'quota-watch'
 export const inject = ['webServer', 'credentials']
@@ -299,6 +303,107 @@ async function fetchDeepseekBalance(key) {
   }
 }
 
+/* ---------- CodeBuddy（本地账本扫描，30 秒 TTL 缓存） ---------- */
+const CODEBUDDY_TTL_MS = 30000
+let codebuddySnapshot = null
+let codebuddyPromise = null
+let codebuddyReadAt = 0
+
+/** TTL 内复用缓存；force=true（手动刷新）跳过 TTL，但仍合并并发请求。 */
+function refreshCodebuddy(force = false) {
+  if (codebuddyPromise) return codebuddyPromise
+  if (!force && codebuddySnapshot && Date.now() - codebuddyReadAt < CODEBUDDY_TTL_MS) {
+    return Promise.resolve(codebuddySnapshot)
+  }
+  codebuddyPromise = readCodebuddyUsage()
+    .then((data) => {
+      codebuddySnapshot = { ...data, updatedAt: Date.now() }
+    })
+    .catch((error) => {
+      codebuddySnapshot = { ok: false, error: errorText(error), updatedAt: Date.now() }
+    })
+    .then(() => {
+      codebuddyReadAt = Date.now()
+      codebuddyPromise = null
+      return codebuddySnapshot
+    })
+  return codebuddyPromise
+}
+
+/* ---------- Antigravity（agy -p /usage，180 秒 TTL 缓存） ---------- */
+// 每读一次要起一次 agy 二进制（2–4 秒），所以缓存比其他源长；手动刷新可绕过。
+const ANTIGRAVITY_TTL_MS = 180000
+let antigravitySnapshot = null
+let antigravityPromise = null
+let antigravityReadAt = 0
+
+function refreshAntigravity(force = false, binPath) {
+  if (antigravityPromise) return antigravityPromise
+  if (!force && antigravitySnapshot && Date.now() - antigravityReadAt < ANTIGRAVITY_TTL_MS) {
+    return Promise.resolve(antigravitySnapshot)
+  }
+  antigravityPromise = readAntigravityUsage({ binPath })
+    .then((data) => {
+      // 失败时保留上次成功值，标 stale，避免胶囊闪成“获取失败”
+      if (!data.ok && antigravitySnapshot && antigravitySnapshot.ok) {
+        antigravitySnapshot = { ...antigravitySnapshot, stale: true, error: data.error, updatedAt: Date.now() }
+      } else {
+        antigravitySnapshot = data
+      }
+    })
+    .catch((error) => {
+      antigravitySnapshot = { ok: false, error: errorText(error), updatedAt: Date.now() }
+    })
+    .then(() => {
+      antigravityReadAt = Date.now()
+      antigravityPromise = null
+      return antigravitySnapshot
+    })
+  return antigravityPromise
+}
+
+/* ---------- 用量账本（缓存命中统计，20 秒 TTL 缓存） ---------- */
+const USAGE_TTL_MS = 20000
+let usageSnapshot = null
+let usagePromise = null
+let usageReadAt = 0
+
+/**
+ * 自建账本为主（readSelfUsage），第三方账本只补自建账本里不存在的日期。
+ * 第三方账本读取失败（ok=false）就只用自建；两路都不抛。
+ */
+async function readUsage() {
+  const now = Date.now()
+  const ledger = await readUsageDays({ now })
+  return readSelfUsage({ storePath: DEFAULT_STORE_PATH, now, fallbackDays: ledger.ok ? ledger.days : null })
+}
+
+/** TTL 内复用缓存；force=true（手动刷新）跳过 TTL，但仍合并并发请求。 */
+function refreshUsage(force = false) {
+  if (usagePromise) return usagePromise
+  if (!force && usageSnapshot && Date.now() - usageReadAt < USAGE_TTL_MS) {
+    return Promise.resolve(usageSnapshot)
+  }
+  usagePromise = readUsage()
+    .then((data) => {
+      // 失败时保留上次成功值，标 stale，避免命中率闪成“获取失败”
+      if (!data.ok && usageSnapshot && usageSnapshot.ok) {
+        usageSnapshot = { ...usageSnapshot, stale: true, error: data.error, updatedAt: data.updatedAt }
+      } else {
+        usageSnapshot = data
+      }
+    })
+    .catch((error) => {
+      usageSnapshot = { ok: false, error: errorText(error), updatedAt: Date.now() }
+    })
+    .then(() => {
+      usageReadAt = Date.now()
+      usagePromise = null
+      return usageSnapshot
+    })
+  return usagePromise
+}
+
 /* ---------- plugin ---------- */
 export function apply(ctx, config = {}) {
   const pollSec = clampPollSec(config.pollIntervalSec)
@@ -403,6 +508,9 @@ export function apply(ctx, config = {}) {
     pollIntervalSec: pollSec,
     codex: snapshot.codex || { ok: false, error: '尚未获取', updatedAt: null },
     deepseek: snapshot.deepseek || { ok: false, error: '尚未获取', updatedAt: null },
+    codebuddy: codebuddySnapshot || { ok: false, error: '尚未获取', updatedAt: null },
+    antigravity: antigravitySnapshot || { ok: false, error: '尚未获取', updatedAt: null },
+    usage: usageSnapshot || { ok: false, error: '尚未获取', updatedAt: null, since: null },
   })
 
   const writeJson = (res, status, body, headers = {}) => {
@@ -427,7 +535,8 @@ export function apply(ctx, config = {}) {
         writeJson(res, 405, { ok: false, error: 'method not allowed' })
         return
       }
-      writeJson(res, 200, overview(), { 'cache-control': 'no-store' })
+      Promise.all([refreshCodebuddy(), refreshAntigravity(false, config.agyBinPath), refreshUsage(false)])
+        .then(() => writeJson(res, 200, overview(), { 'cache-control': 'no-store' }))
     },
   })
 
@@ -440,9 +549,47 @@ export function apply(ctx, config = {}) {
         writeJson(res, 405, { ok: false, error: 'method not allowed' })
         return
       }
-      refreshNow().then(() => writeJson(res, 200, overview(), { 'cache-control': 'no-store' }))
+      refreshNow()
+        .then(() => Promise.all([refreshCodebuddy(true), refreshAntigravity(true, config.agyBinPath), refreshUsage(true)]))
+        .then(() => writeJson(res, 200, overview(), { 'cache-control': 'no-store' }))
     },
   })
+
+  /* ---------- 自建实时用量账本：监听会话事件记账 ----------
+   * 契约（DSH 0.2.2-rc.5，与 @linxin666/dsh-usage 的 Host 端一致）：
+   *   request/header  → event.data.header.config { provider?, model? }
+   *   request/context  → event.data { provider?, model? }
+   *   assistant/message → event.data.usage { inputTokens, outputTokens, cacheReadTokens?, ... }
+   * 只有已知 provider 的会话才记；记账全程 try/catch，绝不影响会话主循环。 */
+  const recorder = createUsageRecorder({ storePath: DEFAULT_STORE_PATH })
+  /** session → 最近一次请求的 { provider, model } */
+  const sessionRoutes = new WeakMap()
+  let recordWarned = false
+
+  ctx.effect(() => {
+    // ctx.on 返回取消订阅函数；万一不是函数，off?.() 直接跳过，监听随 effect 作用域结束
+    const off = ctx.on('session/event', (session, event) => {
+      try {
+        if (event?.type === 'request/header') {
+          const cfg = event.data?.header?.config
+          if (cfg?.provider) sessionRoutes.set(session, { provider: cfg.provider, model: cfg.model || '' })
+        } else if (event?.type === 'request/context') {
+          const d = event.data
+          if (d?.provider) sessionRoutes.set(session, { provider: d.provider, model: d.model || '' })
+        } else if (event?.type === 'assistant/message') {
+          const usage = event.data?.usage
+          const route = sessionRoutes.get(session)
+          if (!usage || !route) return
+          recorder.record({ provider: route.provider, model: route.model || 'unknown', usage })
+        }
+      } catch (error) {
+        if (recordWarned) return
+        recordWarned = true
+        console.warn('[quota-watch] usage record skipped:', errorText(error))
+      }
+    })
+    return () => { off?.(); recorder.dispose() }
+  }, 'quota-watch: usage recorder')
 
   ctx.effect(() => {
     refreshAll()
